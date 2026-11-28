@@ -1,67 +1,251 @@
-import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useEffect, useMemo, useState } from "react";
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 const periods = ["Day", "Week", "Month"] as const;
 type Period = (typeof periods)[number];
 
-const usageByPeriod: Record<
-  Period,
-  { amount: string; cost: string; bars: number[]; labels: string[] }
-> = {
-  Day: {
-    amount: "12.6",
-    cost: "1,890",
-    bars: [30, 45, 37, 66, 52, 82, 62, 100, 72, 54, 68, 43],
-    labels: ["6am", "9am", "12pm", "3pm", "6pm", "9pm"],
-  },
-  Week: {
-    amount: "84.2",
-    cost: "12,630",
-    bars: [55, 76, 48, 92, 63, 100, 70],
-    labels: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-  },
-  Month: {
-    amount: "326.8",
-    cost: "49,020",
-    bars: [62, 74, 56, 88, 70, 100, 68, 83, 61, 76, 92, 69],
-    labels: ["1", "5", "10", "15", "20", "25", "30"],
-  },
+const STORAGE_KEY = "smart-electricity-home-profile";
+const defaultProfile: HomeProfile = { electricityRate: 150, appliances: [] };
+const applianceColors = ["#e79b47", "#e2bf53", "#72a99a", "#7b91c5", "#c47fa0"];
+const daysByPeriod: Record<Period, number> = { Day: 1, Week: 7, Month: 30 };
+
+type Appliance = {
+  id: string;
+  name: string;
+  watts: number;
+  hoursPerDay: number;
+  quantity: number;
 };
 
-const appliances = [
-  {
-    name: "Air conditioner",
-    detail: "Running now · Living room",
-    usage: "4.8",
-    share: 78,
-    color: "#e79b47",
-  },
-  {
-    name: "Water heater",
-    detail: "Used 2 hours ago · Bathroom",
-    usage: "3.2",
-    share: 54,
-    color: "#e2bf53",
-  },
-  {
-    name: "Refrigerator",
-    detail: "Running · Kitchen",
-    usage: "2.1",
-    share: 36,
-    color: "#72a99a",
-  },
-];
+type HomeProfile = {
+  electricityRate: number;
+  appliances: Appliance[];
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function parseProfile(value: string): HomeProfile {
+  const parsed: unknown = JSON.parse(value);
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.electricityRate !== "number" ||
+    !Number.isFinite(parsed.electricityRate) ||
+    parsed.electricityRate < 0 ||
+    !Array.isArray(parsed.appliances)
+  ) {
+    throw new Error("The saved home profile has an invalid format.");
+  }
+
+  const appliances = parsed.appliances.map((item): Appliance => {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      typeof item.name !== "string" ||
+      typeof item.watts !== "number" ||
+      !Number.isFinite(item.watts) ||
+      item.watts <= 0 ||
+      typeof item.hoursPerDay !== "number" ||
+      !Number.isFinite(item.hoursPerDay) ||
+      item.hoursPerDay <= 0 ||
+      item.hoursPerDay > 24 ||
+      typeof item.quantity !== "number" ||
+      !Number.isInteger(item.quantity) ||
+      item.quantity <= 0
+    ) {
+      throw new Error("A saved appliance has invalid values.");
+    }
+
+    return {
+      id: item.id,
+      name: item.name,
+      watts: item.watts,
+      hoursPerDay: item.hoursPerDay,
+      quantity: item.quantity,
+    };
+  });
+
+  return { electricityRate: parsed.electricityRate, appliances };
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : "An unexpected storage error occurred.";
+}
+
+function formatNumber(value: number): string {
+  return Number(value.toFixed(2)).toLocaleString("en-NG");
+}
 
 export default function Index() {
   const [period, setPeriod] = useState<Period>("Day");
-  const usage = usageByPeriod[period];
+  const [profile, setProfile] = useState<HomeProfile>(defaultProfile);
+  const [profileReady, setProfileReady] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [saveAttempt, setSaveAttempt] = useState(0);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [watts, setWatts] = useState("");
+  const [hoursPerDay, setHoursPerDay] = useState("");
+  const [quantity, setQuantity] = useState("1");
+  const [electricityRate, setElectricityRate] = useState("150");
+  const [formError, setFormError] = useState<string | null>(null);
+  const [rateError, setRateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+
+    AsyncStorage.getItem(STORAGE_KEY)
+      .then((savedProfile) => {
+        if (!active) return;
+        if (savedProfile) {
+          const parsedProfile = parseProfile(savedProfile);
+          setProfile(parsedProfile);
+          setElectricityRate(String(parsedProfile.electricityRate));
+        }
+        setProfileReady(true);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setLoadError(getErrorMessage(error));
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [loadAttempt]);
+
+  useEffect(() => {
+    if (!profileReady) return;
+
+    AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(profile))
+      .then(() => setSaveError(null))
+      .catch((error: unknown) => setSaveError(getErrorMessage(error)));
+  }, [profile, profileReady, saveAttempt]);
+
+  const dailyUsageByAppliance = useMemo(
+    () =>
+      profile.appliances.map((appliance) => ({
+        ...appliance,
+        dailyKwh:
+          (appliance.watts * appliance.hoursPerDay * appliance.quantity) / 1000,
+      })),
+    [profile.appliances],
+  );
+  const dailyKwh = dailyUsageByAppliance.reduce(
+    (total, appliance) => total + appliance.dailyKwh,
+    0,
+  );
+  const configuredLoadKw =
+    profile.appliances.reduce(
+      (total, appliance) => total + appliance.watts * appliance.quantity,
+      0,
+    ) / 1000;
+  const periodKwh = dailyKwh * daysByPeriod[period];
+  const estimatedCost = periodKwh * profile.electricityRate;
+  const sortedAppliances = [...dailyUsageByAppliance].sort(
+    (first, second) => second.dailyKwh - first.dailyKwh,
+  );
+
+  function resetApplianceForm() {
+    setEditingId(null);
+    setName("");
+    setWatts("");
+    setHoursPerDay("");
+    setQuantity("1");
+    setFormError(null);
+  }
+
+  function editAppliance(appliance: Appliance) {
+    setEditingId(appliance.id);
+    setName(appliance.name);
+    setWatts(String(appliance.watts));
+    setHoursPerDay(String(appliance.hoursPerDay));
+    setQuantity(String(appliance.quantity));
+    setFormError(null);
+    setSetupOpen(true);
+  }
+
+  function saveAppliance() {
+    const parsedWatts = Number(watts);
+    const parsedHours = Number(hoursPerDay);
+    const parsedQuantity = Number(quantity);
+
+    if (!name.trim()) {
+      setFormError("Enter an appliance name.");
+      return;
+    }
+    if (!Number.isFinite(parsedWatts) || parsedWatts <= 0) {
+      setFormError("Enter a wattage greater than zero.");
+      return;
+    }
+    if (!Number.isFinite(parsedHours) || parsedHours <= 0 || parsedHours > 24) {
+      setFormError("Hours used must be greater than zero and no more than 24.");
+      return;
+    }
+    if (!Number.isInteger(parsedQuantity) || parsedQuantity <= 0) {
+      setFormError("Enter a whole number of appliances, at least 1.");
+      return;
+    }
+
+    const appliance: Appliance = {
+      id:
+        editingId ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: name.trim(),
+      watts: parsedWatts,
+      hoursPerDay: parsedHours,
+      quantity: parsedQuantity,
+    };
+    setProfile((current) => ({
+      ...current,
+      appliances: editingId
+        ? current.appliances.map((item) =>
+            item.id === editingId ? appliance : item,
+          )
+        : [...current.appliances, appliance],
+    }));
+    resetApplianceForm();
+  }
+
+  function saveElectricityRate() {
+    const parsedRate = Number(electricityRate);
+    if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+      setRateError("Enter a valid rate of zero or more.");
+      return;
+    }
+
+    setProfile((current) => ({ ...current, electricityRate: parsedRate }));
+    setRateError(null);
+  }
+
+  function removeAppliance(id: string) {
+    setProfile((current) => ({
+      ...current,
+      appliances: current.appliances.filter((appliance) => appliance.id !== id),
+    }));
+    if (editingId === id) resetApplianceForm();
+  }
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <ScrollView
         contentContainerStyle={styles.container}
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
       >
         <View style={styles.header}>
           <View>
@@ -78,33 +262,37 @@ export default function Index() {
 
         <View style={styles.connectionRow}>
           <View style={styles.connectionDot} />
-          <Text style={styles.connectionText}>Meter connected</Text>
-          <Text style={styles.connectionTime}>Updated just now</Text>
+          <Text style={styles.connectionText}>Manual estimates</Text>
+          <Text style={styles.connectionTime}>
+            {profile.appliances.length}{" "}
+            {profile.appliances.length === 1 ? "appliance" : "appliances"}
+          </Text>
         </View>
 
         <View style={styles.powerCard}>
           <View style={styles.powerTopRow}>
-            <Text style={styles.cardLabel}>LIVE POWER DRAW</Text>
+            <Text style={styles.cardLabel}>CONFIGURED APPLIANCE LOAD</Text>
             <View style={styles.liveTag}>
-              <View style={styles.liveDot} />
-              <Text style={styles.liveText}>LIVE</Text>
+              <Text style={styles.liveText}>ESTIMATE</Text>
             </View>
           </View>
           <View style={styles.powerValueRow}>
-            <Text style={styles.powerValue}>1.84</Text>
+            <Text style={styles.powerValue}>{configuredLoadKw.toFixed(2)}</Text>
             <Text style={styles.powerUnit}>kW</Text>
           </View>
           <View style={styles.powerDivider} />
           <View style={styles.powerFooter}>
-            <Text style={styles.powerFooterText}>Typical home load</Text>
-            <Text style={styles.powerFooterAccent}>↓ 12% from yesterday</Text>
+            <Text style={styles.powerFooterText}>Rated load entered</Text>
+            <Text style={styles.powerFooterAccent}>
+              Not a live meter reading
+            </Text>
           </View>
           <View style={styles.powerGlow} />
         </View>
 
         <View style={styles.sectionHeading}>
           <Text style={styles.sectionTitle}>Your usage</Text>
-          <Text style={styles.demoLabel}>SAMPLE DATA</Text>
+          <Text style={styles.demoLabel}>ESTIMATED</Text>
         </View>
         <View style={styles.periodSelector}>
           {periods.map((item) => (
@@ -134,7 +322,7 @@ export default function Index() {
           <View>
             <Text style={styles.metricLabel}>ENERGY USED</Text>
             <Text style={styles.metricValue}>
-              {usage.amount}
+              {formatNumber(periodKwh)}
               <Text style={styles.metricUnit}> kWh</Text>
             </Text>
           </View>
@@ -143,83 +331,255 @@ export default function Index() {
             <Text style={styles.metricLabel}>EST. COST</Text>
             <Text style={styles.costValue}>
               <Text style={styles.naira}>₦</Text>
-              {usage.cost}
+              {Math.round(estimatedCost).toLocaleString("en-NG")}
             </Text>
           </View>
         </View>
 
-        <View style={styles.chartCard}>
-          <View style={styles.chartHeader}>
-            <Text style={styles.chartTitle}>Consumption</Text>
-            <Text style={styles.chartUnit}>kWh</Text>
-          </View>
-          <View style={styles.chart}>
-            {usage.bars.map((height, index) => (
-              <View key={`${period}-${index}`} style={styles.barSlot}>
-                <View
-                  style={[
-                    styles.bar,
-                    { height: `${height}%` },
-                    height === Math.max(...usage.bars) && styles.barPeak,
-                  ]}
-                />
-              </View>
-            ))}
-          </View>
-          <View style={styles.chartLabels}>
-            {usage.labels.map((label) => (
-              <Text key={label} style={styles.chartLabel}>
-                {label}
-              </Text>
-            ))}
-          </View>
+        <View style={styles.rateSummary}>
+          <Text style={styles.rateSummaryLabel}>Your electricity rate</Text>
+          <Text style={styles.rateSummaryValue}>
+            ₦{formatNumber(profile.electricityRate)} / kWh
+          </Text>
         </View>
 
         <View style={styles.applianceHeading}>
           <View>
             <Text style={styles.sectionTitle}>Top appliances</Text>
-            <Text style={styles.sectionHint}>Biggest energy users today</Text>
+            <Text style={styles.sectionHint}>Estimated daily energy use</Text>
           </View>
-          <Text style={styles.seeAll}>DETAILS ↗</Text>
+          <Pressable
+            onPress={() => setSetupOpen((open) => !open)}
+            disabled={!profileReady}
+            style={styles.setupToggle}
+            accessibilityRole="button"
+            accessibilityState={{
+              expanded: setupOpen,
+              disabled: !profileReady,
+            }}
+          >
+            <Text style={styles.setupToggleText}>
+              {setupOpen ? "CLOSE" : "EDIT HOME"}
+            </Text>
+          </Pressable>
         </View>
+
+        {loadError ? (
+          <View style={styles.storageErrorCard}>
+            <Text style={styles.storageErrorText}>
+              Could not load your saved home details: {loadError}
+            </Text>
+            <Pressable
+              onPress={() => {
+                setProfileReady(false);
+                setLoadError(null);
+                setLoadAttempt((attempt) => attempt + 1);
+              }}
+              style={styles.retryButton}
+              accessibilityRole="button"
+            >
+              <Text style={styles.retryButtonText}>Try again</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {saveError ? (
+          <View style={styles.saveErrorRow}>
+            <Text style={styles.saveErrorText}>
+              Your changes could not be saved: {saveError}
+            </Text>
+            <Pressable
+              onPress={() => setSaveAttempt((attempt) => attempt + 1)}
+              accessibilityRole="button"
+            >
+              <Text style={styles.retryButtonText}>Retry</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {setupOpen && profileReady ? (
+          <View style={styles.setupCard}>
+            <Text style={styles.formTitle}>Home setup</Text>
+            <Text style={styles.formHint}>
+              Add your appliances to estimate daily energy use and cost.
+            </Text>
+
+            <Text style={styles.inputLabel}>Electricity rate (₦ per kWh)</Text>
+            <View style={styles.rateInputRow}>
+              <TextInput
+                value={electricityRate}
+                onChangeText={setElectricityRate}
+                keyboardType="decimal-pad"
+                style={[styles.textInput, styles.rateInput]}
+                accessibilityLabel="Electricity rate in naira per kilowatt-hour"
+                placeholder="150"
+                placeholderTextColor="#a0aaa3"
+              />
+              <Pressable
+                onPress={saveElectricityRate}
+                style={styles.secondaryButton}
+                accessibilityRole="button"
+              >
+                <Text style={styles.secondaryButtonText}>Save rate</Text>
+              </Pressable>
+            </View>
+            {rateError ? (
+              <Text style={styles.formError}>{rateError}</Text>
+            ) : null}
+
+            <View style={styles.formDivider} />
+            <Text style={styles.formTitle}>
+              {editingId ? "Edit appliance" : "Add an appliance"}
+            </Text>
+            <Text style={styles.inputLabel}>Appliance name</Text>
+            <TextInput
+              value={name}
+              onChangeText={setName}
+              style={styles.textInput}
+              placeholder="e.g. Standing fan"
+              placeholderTextColor="#a0aaa3"
+              returnKeyType="next"
+              accessibilityLabel="Appliance name"
+            />
+            <View style={styles.inputColumns}>
+              <View style={styles.inputColumn}>
+                <Text style={styles.inputLabel}>Power (watts)</Text>
+                <TextInput
+                  value={watts}
+                  onChangeText={setWatts}
+                  keyboardType="decimal-pad"
+                  style={styles.textInput}
+                  placeholder="75"
+                  placeholderTextColor="#a0aaa3"
+                  accessibilityLabel="Appliance power in watts"
+                />
+              </View>
+              <View style={styles.inputColumn}>
+                <Text style={styles.inputLabel}>Hours used per day</Text>
+                <TextInput
+                  value={hoursPerDay}
+                  onChangeText={setHoursPerDay}
+                  keyboardType="decimal-pad"
+                  style={styles.textInput}
+                  placeholder="8"
+                  placeholderTextColor="#a0aaa3"
+                  accessibilityLabel="Hours used per day"
+                />
+              </View>
+            </View>
+            <Text style={styles.inputLabel}>How many do you have?</Text>
+            <TextInput
+              value={quantity}
+              onChangeText={setQuantity}
+              keyboardType="number-pad"
+              style={styles.textInput}
+              placeholder="1"
+              placeholderTextColor="#a0aaa3"
+              accessibilityLabel="Number of appliances"
+            />
+            {formError ? (
+              <Text style={styles.formError}>{formError}</Text>
+            ) : null}
+            <View style={styles.formActions}>
+              {editingId ? (
+                <Pressable
+                  onPress={resetApplianceForm}
+                  style={styles.cancelButton}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.cancelButtonText}>Cancel</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={saveAppliance}
+                style={styles.primaryButton}
+                accessibilityRole="button"
+              >
+                <Text style={styles.primaryButtonText}>
+                  {editingId ? "Save appliance" : "Add appliance"}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
         <View style={styles.applianceList}>
-          {appliances.map((appliance, index) => (
+          {sortedAppliances.length === 0 ? (
+            <Text style={styles.emptyState}>
+              No appliances added yet. Choose “Edit home” to enter your home’s
+              appliances and usage.
+            </Text>
+          ) : null}
+          {sortedAppliances.map((appliance, index) => (
             <View
-              key={appliance.name}
+              key={appliance.id}
               style={[styles.applianceRow, index > 0 && styles.applianceBorder]}
             >
               <View
                 style={[
                   styles.applianceMark,
-                  { backgroundColor: appliance.color },
+                  {
+                    backgroundColor:
+                      applianceColors[index % applianceColors.length],
+                  },
                 ]}
               />
               <View style={styles.applianceInfo}>
                 <Text style={styles.applianceName}>{appliance.name}</Text>
-                <Text style={styles.applianceDetail}>{appliance.detail}</Text>
+                <Text style={styles.applianceDetail}>
+                  {appliance.watts} W · {appliance.hoursPerDay} h/day ·{" "}
+                  {appliance.quantity}{" "}
+                  {appliance.quantity === 1 ? "unit" : "units"}
+                </Text>
                 <View style={styles.usageTrack}>
                   <View
                     style={[
                       styles.usageFill,
                       {
-                        width: `${appliance.share}%`,
-                        backgroundColor: appliance.color,
+                        width: `${
+                          dailyKwh > 0
+                            ? (appliance.dailyKwh / dailyKwh) * 100
+                            : 0
+                        }%`,
+                        backgroundColor:
+                          applianceColors[index % applianceColors.length],
                       },
                     ]}
                   />
                 </View>
               </View>
               <View style={styles.applianceAmount}>
-                <Text style={styles.applianceValue}>{appliance.usage}</Text>
+                <Text style={styles.applianceValue}>
+                  {formatNumber(appliance.dailyKwh)}
+                </Text>
                 <Text style={styles.applianceUnit}>kWh</Text>
+              </View>
+              <View style={styles.applianceActions}>
+                <Pressable
+                  onPress={() => editAppliance(appliance)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Edit ${appliance.name}`}
+                  hitSlop={6}
+                >
+                  <Text style={styles.applianceActionText}>Edit</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => removeAppliance(appliance.id)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove ${appliance.name}`}
+                  hitSlop={6}
+                >
+                  <Text style={styles.removeActionText}>Remove</Text>
+                </Pressable>
               </View>
             </View>
           ))}
         </View>
 
         <Text style={styles.footnote}>
-          Demo readings shown. Connect a compatible meter for real-time
-          monitoring.
+          Estimates use appliance wattage × daily hours × quantity. Your actual
+          usage may vary. Weekly estimates use 7 days; monthly estimates use 30
+          days.
         </Text>
       </ScrollView>
     </SafeAreaView>
@@ -227,6 +587,122 @@ export default function Index() {
 }
 
 const styles = StyleSheet.create({
+  rateSummary: {
+    backgroundColor: "#fff",
+    borderRadius: 12,
+    paddingHorizontal: 15,
+    paddingVertical: 13,
+    marginBottom: 24,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  rateSummaryLabel: { color: "#7b8780", fontSize: 11 },
+  rateSummaryValue: { color: "#30443a", fontSize: 12, fontWeight: "700" },
+  setupToggle: {
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    backgroundColor: "#e5ede6",
+    borderRadius: 9,
+  },
+  setupToggleText: {
+    color: "#426c54",
+    fontSize: 9,
+    fontWeight: "800",
+    letterSpacing: 0.5,
+  },
+  storageErrorCard: {
+    padding: 14,
+    backgroundColor: "#fff2ec",
+    borderRadius: 12,
+    marginBottom: 12,
+  },
+  storageErrorText: { color: "#8e4333", fontSize: 12, lineHeight: 18 },
+  retryButton: { alignSelf: "flex-start", marginTop: 9 },
+  retryButtonText: { color: "#426c54", fontSize: 12, fontWeight: "700" },
+  saveErrorRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    padding: 12,
+    backgroundColor: "#fff2ec",
+    borderRadius: 12,
+    marginBottom: 12,
+  },
+  saveErrorText: { flex: 1, color: "#8e4333", fontSize: 11, lineHeight: 16 },
+  setupCard: {
+    backgroundColor: "#fff",
+    borderRadius: 14,
+    padding: 16,
+    marginBottom: 14,
+  },
+  formTitle: { color: "#30443a", fontSize: 14, fontWeight: "700" },
+  formHint: { color: "#88948d", fontSize: 11, lineHeight: 16, marginTop: 4 },
+  inputLabel: {
+    color: "#536158",
+    fontSize: 10,
+    fontWeight: "700",
+    marginTop: 13,
+    marginBottom: 6,
+  },
+  textInput: {
+    minHeight: 42,
+    borderWidth: 1,
+    borderColor: "#e3e9e3",
+    borderRadius: 9,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    color: "#263b33",
+    backgroundColor: "#fbfcfa",
+    fontSize: 13,
+  },
+  rateInputRow: { flexDirection: "row", alignItems: "center", gap: 9 },
+  rateInput: { flex: 1 },
+  secondaryButton: {
+    minHeight: 42,
+    paddingHorizontal: 14,
+    justifyContent: "center",
+    backgroundColor: "#e7eee8",
+    borderRadius: 9,
+  },
+  secondaryButtonText: { color: "#426c54", fontSize: 11, fontWeight: "700" },
+  formDivider: { height: 1, backgroundColor: "#edf0ed", marginVertical: 16 },
+  inputColumns: { flexDirection: "row", gap: 10 },
+  inputColumn: { flex: 1 },
+  formError: { color: "#a44332", fontSize: 11, lineHeight: 16, marginTop: 8 },
+  formActions: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: 9,
+    marginTop: 15,
+  },
+  cancelButton: {
+    minHeight: 42,
+    justifyContent: "center",
+    paddingHorizontal: 14,
+    borderRadius: 9,
+    backgroundColor: "#f0f3f0",
+  },
+  cancelButtonText: { color: "#536158", fontSize: 11, fontWeight: "700" },
+  primaryButton: {
+    minHeight: 42,
+    justifyContent: "center",
+    paddingHorizontal: 16,
+    borderRadius: 9,
+    backgroundColor: "#356b58",
+  },
+  primaryButtonText: { color: "#fff", fontSize: 11, fontWeight: "700" },
+  emptyState: {
+    color: "#7b8780",
+    fontSize: 12,
+    lineHeight: 18,
+    paddingVertical: 18,
+    paddingHorizontal: 4,
+  },
+  applianceActions: { alignItems: "flex-end", gap: 7, marginLeft: 9 },
+  applianceActionText: { color: "#548069", fontSize: 10, fontWeight: "700" },
+  removeActionText: { color: "#a45b4b", fontSize: 10, fontWeight: "600" },
   safeArea: {
     flex: 1,
     backgroundColor: "#f3f5f2",
@@ -304,7 +780,6 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     borderRadius: 20,
   },
-  liveDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: "#a5e0a9" },
   liveText: {
     color: "#d6f0d7",
     fontSize: 9,
@@ -413,44 +888,6 @@ const styles = StyleSheet.create({
   },
   costValue: { color: "#263b33", fontSize: 21, fontWeight: "700" },
   naira: { color: "#658271", fontSize: 15, fontWeight: "600" },
-  chartCard: {
-    backgroundColor: "#fff",
-    borderRadius: 14,
-    padding: 16,
-    marginBottom: 25,
-  },
-  chartHeader: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 14,
-  },
-  chartTitle: { color: "#30443a", fontSize: 12, fontWeight: "700" },
-  chartUnit: { color: "#9aa39d", fontSize: 10 },
-  chart: {
-    height: 92,
-    flexDirection: "row",
-    alignItems: "flex-end",
-    gap: 6,
-    borderBottomWidth: 1,
-    borderBottomColor: "#edf0ec",
-    paddingBottom: 1,
-  },
-  barSlot: { flex: 1, height: "100%", justifyContent: "flex-end" },
-  bar: {
-    width: "100%",
-    minHeight: 5,
-    borderTopLeftRadius: 4,
-    borderTopRightRadius: 4,
-    backgroundColor: "#b8d1bd",
-  },
-  barPeak: { backgroundColor: "#4d8c6b" },
-  chartLabels: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    marginTop: 8,
-  },
-  chartLabel: { color: "#a0a9a2", fontSize: 9 },
   applianceHeading: {
     flexDirection: "row",
     alignItems: "center",
@@ -458,12 +895,6 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   sectionHint: { color: "#88948d", fontSize: 11, marginTop: 4 },
-  seeAll: {
-    color: "#548069",
-    fontSize: 9,
-    fontWeight: "700",
-    letterSpacing: 0.6,
-  },
   applianceList: {
     backgroundColor: "#fff",
     borderRadius: 14,
